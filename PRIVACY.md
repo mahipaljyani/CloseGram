@@ -20,6 +20,8 @@ CloseGram opens Instagram's own website, instagram.com, inside the app. When you
 
 While you use Instagram's website, Instagram (Meta) handles your data under its own [privacy policy](https://privacycenter.instagram.com/policy). "Sign out and clear data" in Settings removes the website's cookies and data from the app.
 
+The privacy label on the App Store lists what Instagram's website may collect while you use it in CloseGram, because Apple asks apps to declare that. CloseGram itself receives none of it.
+
 ## Permissions
 
 - **Camera, microphone and photos:** only if you use a feature of Instagram's website that needs them.
