@@ -4,7 +4,7 @@ Instagram for the people you actually know. No Reels, no Explore rabbit hole, no
 
 CloseGram is a small, open-source iPhone app that opens Instagram's website inside a clean wrapper and strips out the parts built to keep you scrolling. You keep your friends' posts, stories if you want them, and your DMs.
 
-Everything runs on your phone. There is no server, no account and no tracking.
+Everything runs on your phone. There is no server, no account and no tracking. See the [privacy policy](PRIVACY.md).
 
 ## What it does
 
