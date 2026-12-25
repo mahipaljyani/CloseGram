@@ -304,6 +304,11 @@ let folder = CommandLine.arguments[1]
     let spent = await page.int("window.__m.ms") - before
     let longest = await page.int("Math.round(window.__m.max)")
 
+    // A pinned header can get stuck in the middle of the feed on a real iPhone, so it must scroll away.
+    _ = await page.js("scrollTo(0, 900); await window.__t.sleep(200);")
+    let header = await page.text("Math.round(document.querySelector('header.top').getBoundingClientRect().top)")
+    _ = await page.js("scrollTo(0, 0); await window.__t.sleep(200);")
+    report.check("scroll: Instagram's header scrolls away with the page", header == "-900", "top at \(header)")
     report.check("scroll: no jumps going down", run.down.smooth, run.down.detail)
     report.check("scroll: no blank screen going down", run.down.blank == 0, "\(run.down.blank) of \(run.down.steps) steps")
     report.check("scroll: no jumps going up", run.up.smooth, run.up.detail)

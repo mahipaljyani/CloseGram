@@ -59,6 +59,10 @@ enum InjectedScript {
       // Browsers that hold the scroll position themselves get it wrong here: they react to the full height
       // a post has for a moment before it is hidden, and move the feed back by one post, over and over.
       css.push('html[data-qg-route="home"]{overflow-anchor:none!important}');
+      // Instagram pins its header to the screen. iOS can lose track of a pinned bar while the page's height
+      // changes, as it does when posts load, and leave it in the middle of the feed. On Home it stays at the
+      // top of the page instead, and scrolls away with it.
+      css.push('html[data-qg-route="home"] body>* header:not(article header){position:absolute!important}');
       css.push('article[data-qg-post="hidden"]{display:block!important;height:0!important;min-height:0!important;' +
                'margin:0!important;padding:0!important;border:0!important;overflow:hidden!important;visibility:hidden!important}' +
                'article[data-qg-post="hidden"][data-qg-past]{height:1px!important}' +
