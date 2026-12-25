@@ -1,9 +1,14 @@
 import SwiftUI
 
+/// What you can say you're here for.
+enum PauseChoice {
+    case messages, search, feed
+}
+
 /// "What are you here for?" shown on opening, with a short wait before the choices unlock.
 struct PauseView: View {
     let messagesOnly: Bool
-    let choose: (String?) -> Void // a path to open, or nil for the usual start page
+    let choose: (PauseChoice) -> Void
 
     @State private var left = 5
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -11,17 +16,16 @@ struct PauseView: View {
     private struct Choice: Identifiable {
         let id: String
         let icon: String
-        let path: String?
+        let goal: PauseChoice
     }
 
     private var choices: [Choice] {
-        let messages = Choice(id: "Messages", icon: "paperplane", path: "/direct/inbox/")
+        let messages = Choice(id: "Messages", icon: "paperplane", goal: .messages)
         if messagesOnly { return [messages] }
         return [
             messages,
-            Choice(id: "Post something", icon: "plus.app", path: nil),
-            Choice(id: "Look someone up", icon: "magnifyingglass", path: "/explore/"),
-            Choice(id: "Browse my feed", icon: "house", path: nil),
+            Choice(id: "Look someone up", icon: "magnifyingglass", goal: .search),
+            Choice(id: "Browse my feed", icon: "house", goal: .feed),
         ]
     }
 
@@ -36,7 +40,7 @@ struct PauseView: View {
             VStack(spacing: 12) {
                 ForEach(choices) { choice in
                     Button {
-                        choose(choice.path)
+                        choose(choice.goal)
                     } label: {
                         Label(choice.id, systemImage: choice.icon)
                             .frame(maxWidth: .infinity, alignment: .leading)

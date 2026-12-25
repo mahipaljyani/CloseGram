@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Instagram</title>
+<!-- A stand-in for instagram.com that copies the behaviour measured on the real site:
+     a virtualised feed, the feed's JSON, the phone-width layout and in-page navigation. -->
+<style>
+  body { margin: 0; font: 14px -apple-system, sans-serif; background: #0c1014; color: #fff; }
+  header.top { position: fixed; top: 0; left: 0; right: 0; height: 60px; background: #0c1014; z-index: 1; }
+  main { display: block; padding-top: 60px; padding-bottom: 50px; }
+  .nav { position: fixed; bottom: 0; left: 0; right: 0; height: 50px; background: #0c1014; z-index: 2; }
+  .nav .row { display: flex; justify-content: space-around; height: 49px; }
+  .bubble { position: fixed; right: 16px; bottom: 82px; width: 56px; height: 56px; background: #222; }
+  .appbar { position: fixed; bottom: 50px; left: 0; right: 0; height: 64px; background: #1c2126; z-index: 3; }
+  .stories { display: flex; overflow-x: auto; height: 100px; }
+  .stories > div { flex: 0 0 90px; }
+  article { flex: none; overflow: hidden; border-bottom: 1px solid #222; }
+  .media { background: #333; }
+  .spinner { height: 60px; }
+  .clips { height: 600px; overflow-y: scroll; scroll-snap-type: y mandatory; }
+  .clips .slide { height: 560px; margin-bottom: 12px; scroll-snap-align: start; }
+  .clips.page { height: auto; overflow: visible; scroll-snap-type: none; }
+  .clips video, .story video { display: block; width: 300px; height: 480px; background: #333; }
+  .remarks { height: 70px; overflow-y: auto; }
+  .story { display: flex; overflow-x: scroll; scroll-snap-type: x mandatory; }
+  .story > div { flex: 0 0 100%; scroll-snap-align: start; }
+</style>
+</head>
+<body>
+<div id="mount_0_0_aa"></div>
+<!--FIRST_PAGE-->
+<script>
+(function () {
+  var opts = window.__fakeOpts || {};
+  var CONN = 'xdt_api__v1__feed__timeline__connection';
+  var ME = 'test_person';
+  var F = window.__fake = {
+    requests: 0, items: [], mountedIds: {}, painted: {}, seen: {}, unread: 13,
+    videosStarted: 0, errors: []
+  };
+  window.addEventListener('error', function (e) { F.errors.push(String(e.message)); });
+
+  function el(tag, attrs, children) {
+    var node = document.createElement(tag);
+    for (var k in attrs || {}) {
+      if (k === 'text') { node.textContent = attrs[k]; } else { node.setAttribute(k, attrs[k]); }
+    }
+    (children || []).forEach(function (c) { if (c) { node.appendChild(c); } });
+    return node;
+  }
+  function icon(label) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('aria-label', label);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('width', '24');
+    svg.setAttribute('height', '24');
+    return svg;
+  }
+
+  // ---- Posts ----------------------------------------------------------------
+  function mediaOf(node) {
+    return node.media || (node.ad && node.ad.items[0]) || (node.explore_story && node.explore_story.media);
+  }
+  function fakeVideo() {
+    // No real playback: just enough state to see whether something paused it.
+    var v = el('video', { muted: '' });
+    var playing = true;
+    F.videosStarted++;
+    Object.defineProperty(v, 'paused', { get: function () { return !playing; } });
+    v.play = function () { playing = true; return Promise.resolve(); };
+    v.pause = function () { playing = false; };
+    return v;
+  }
+  function buildPost(item) {
+    var m = item.media, kind = m.test_kind, user = m.user.username;
+    var isReel = kind === 'clips';
+    var article = el('article', {});
+    article.__item = item;
+    // The real feed component, a few levels above each post, has its own function for the next page.
+    if (opts.component) {
+      article.__reactFiber$fake = { memoizedProps: {}, 'return': { memoizedProps: null, 'return': { memoizedProps: {
+        get items() { return F.items; }, get hasNextPage() { return hasNext; }, get isFetching() { return loading; }, onNextPage: loadNext
+      } } } };
+    }
+    var header = el('div', {}, [
+      el('a', { href: '/' + user + '/', role: 'link' }, [el('span', { text: user })]),
+      el('a', { href: '/' + user + (isReel ? '/reel/' : '/p/') + m.code + '/', role: 'link' }, [el('time', { text: '2h' })])
+    ]);
+    if (kind === 'ad') {
+      header.appendChild(el('span', { text: 'Ad' }));
+      header.appendChild(el('a', { href: 'https://www.facebook.com/ads/ig_redirect/?d=x&a_mpk=1', text: 'Shop now' }));
+    }
+    if (kind === 'explore') { header.appendChild(el('span', { text: 'Suggested for you' })); }
+    if (kind === 'explore' || kind === 'notFollowed') {
+      header.appendChild(el('div', { role: 'button', tabindex: '0', text: 'Follow' }));
+    }
+    var labelSlot = el('span', {});
+    header.appendChild(labelSlot);
+    if (kind === 'lateAd') {
+      // The real site can fill in the ad label some time after the post itself.
+      setTimeout(function () { labelSlot.appendChild(el('span', { text: 'Sponsored' })); item.labelled = true; }, 400);
+    }
+    var media = el('div', { 'class': 'media' });
+    media.style.height = m.test_height + 'px';
+    if (isReel || kind === 'ad') { media.appendChild(fakeVideo()); }
+    var actions = el('div', {}, ['Like', 'Comment', 'Repost', 'Share', 'Save'].map(function (name) {
+      return el('div', { role: 'button', tabindex: '0' }, [icon(name)]);
+    }));
+    actions.appendChild(el('span', { text: '1,234', 'class': 'count' }));
+    var liked = el('div', {}, [el('a', { href: '/p/' + m.code + '/liked_by/', text: 'Liked by someone and others' })]);
+    // Real posts are deeply nested, which is what makes scanning them slow.
+    var caption = el('div', {}, [el('span', { text: m.test_caption })]);
+    for (var i = 0; i < 120; i++) { caption.appendChild(el('span', {}, [el('span', { text: ' word' + i })])); }
+    caption.style.cssText = 'height:40px;overflow:hidden';
+    [header, media, actions, liked, caption].forEach(function (n) { article.appendChild(n); });
+    return article;
+  }
+
+  // ---- Virtualised feed ------------------------------------------------------
+  // Off-screen posts are swapped for padding on the container. A post counts 800px until it has
+  // been measured. The first mounted post whose rect touches the screen anchors the window, which is
+  // that post, the ones after it that fill the screen, and 3 more each side (7 or 8 in all on the real
+  // site). A post that reports 0,0,0,0 always touches the screen, so it pins the window in place.
+  var GUESS = 800, EXTRA = 3;
+  var feed = null;
+
+  function newFeed() {
+    var box = el('div', {});
+    box.style.cssText = 'display:flex;flex-direction:column;position:relative;padding-top:0px;padding-bottom:0px';
+    return { box: box, spinner: el('div', { 'class': 'spinner', text: ' ' }), mounted: {}, heights: {}, queued: false };
+  }
+  function heightOf(i) { var h = feed.heights[F.items[i].id]; return h === undefined ? GUESS : h; }
+  function measure() {
+    for (var id in feed.mounted) { feed.heights[id] = feed.mounted[id].getBoundingClientRect().height; }
+  }
+  function firstVisible() {
+    for (var i = 0; i < F.items.length; i++) {
+      var node = feed.mounted[F.items[i].id];
+      if (!node) { continue; }
+      var r = node.getBoundingClientRect();
+      if (r.bottom >= 0 && r.top <= innerHeight) { return i; }
+    }
+    // Nothing mounted is on screen: work it out from the known heights.
+    var y = feed.box.getBoundingClientRect().top;
+    for (var j = 0; j < F.items.length; j++) { y += heightOf(j); if (y > 0) { return j; } }
+    return Math.max(0, F.items.length - 1);
+  }
+  function updateFeed() {
+    if (!feed || !F.items.length) { return; }
+    measure();
+    var first = firstVisible();
+    var anchor = feed.mounted[F.items[first].id], y = anchor ? anchor.getBoundingClientRect().top : 0, last = first;
+    for (y += heightOf(last); y < innerHeight && last < F.items.length - 1; y += heightOf(last)) { last++; }
+    var start = Math.max(0, first - EXTRA), end = Math.min(F.items.length, last + EXTRA + 1);
+    var want = {}, top = 0, bottom = 0, i;
+    for (i = 0; i < F.items.length; i++) {
+      if (i < start) { top += heightOf(i); } else if (i >= end) { bottom += heightOf(i); } else { want[F.items[i].id] = true; }
+    }
+    for (var id in feed.mounted) { if (!want[id]) { feed.mounted[id].remove(); delete feed.mounted[id]; } }
+    var next = null;
+    for (i = end - 1; i >= start; i--) {
+      var item = F.items[i], node = feed.mounted[item.id];
+      if (!node) {
+        node = buildPost(item);
+        feed.mounted[item.id] = node;
+        F.mountedIds[item.id] = item.media.test_kind;
+        feed.box.insertBefore(node, next);
+        firstPaint.observe(node);
+        moves.observe(node);
+      }
+      next = node;
+    }
+    feed.box.style.paddingTop = top + 'px';
+    feed.box.style.paddingBottom = bottom + 'px';
+    for (id in feed.mounted) { if (feed.heights[id] === undefined) { feed.heights[id] = feed.mounted[id].getBoundingClientRect().height; } }
+  }
+  function queueUpdate() {
+    if (!feed || feed.queued) { return; }
+    feed.queued = true;
+    requestAnimationFrame(function () { if (feed) { feed.queued = false; updateFeed(); } });
+  }
+  // The next page is only asked for by a scroll near the end. Measured on the real site: with every post
+  // hidden and nothing to scroll, it never asked at all.
+  window.addEventListener('scroll', function () { queueUpdate(); maybeLoad(); }, { passive: true });
+  // Posts coming into or going out of view without a scroll also move the window along.
+  var moves = new IntersectionObserver(queueUpdate);
+
+  // Runs after the script has had its chance and just before the new post is drawn for the first time.
+  var UNWANTED = { ad: 1, clips: 1, explore: 1, notFollowed: 1 };
+  var firstPaint = new ResizeObserver(function (entries) {
+    entries.forEach(function (entry) {
+      var item = entry.target.__item;
+      firstPaint.unobserve(entry.target);
+      if (UNWANTED[item.media.test_kind] && entry.target.offsetHeight > 1) { F.painted[item.id] = item.media.test_kind; }
+    });
+  });
+
+  // ---- Feed data --------------------------------------------------------------
+  var hasNext = false, cursor = null, loading = false;
+  function ingest(conn) {
+    hasNext = conn.page_info.has_next_page;
+    cursor = conn.page_info.end_cursor;
+    conn.edges.forEach(function (edge) {
+      var m = mediaOf(edge.node);
+      if (m) { F.items.push({ id: m.pk, media: m }); }
+    });
+    updateFeed();
+  }
+  function maybeLoad() {
+    if (!feed || loading || !hasNext) { return; }
+    if (document.documentElement.scrollHeight - scrollY - innerHeight > innerHeight) { return; }
+    loadNext();
+  }
+  // Screens of posts a friend made that are loaded but have not been on screen yet.
+  F.waiting = function () {
+    return F.items.reduce(function (sum, item) {
+      return sum + (UNWANTED[item.media.test_kind] || F.seen[item.id] ? 0 : item.media.test_height + 100);
+    }, 0) / innerHeight;
+  };
+  function loadNext() {
+    loading = true;
+    F.requests++;
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', '/graphql/query?cursor=' + cursor);
+    xhr.onload = function () {
+      loading = false;
+      xhr.responseText.split('\n').forEach(function (line) {
+        if (line) { ingest(JSON.parse(line).data[CONN]); }
+      });
+    };
+    xhr.send();
+  }
+  function readFirstPage() {
+    var tag = document.querySelector('script[data-sjs]');
+    if (!tag) { return; }
+    var o = JSON.parse(tag.textContent);
+    ingest(o.require[0][3][0].__bbox.require[0][3][1].__bbox.result.data[CONN]);
+  }
+
+  // ---- Page parts ---------------------------------------------------------------
+  function badge() {
+    if (!F.unread) { return null; }
+    return el('div', { 'aria-label': 'Direct messaging - ' + F.unread + ' new notifications link', 'class': 'badge' },
+      [el('div', {}, [el('span', { text: F.unread > 9 ? '9+' : String(F.unread) })])]);
+  }
+  function navLink(href, label) {
+    return el('div', {}, [el('div', {}, [el('span', {}, [el('div', {}, [
+      el('a', { href: href, role: 'link', tabindex: '0' }, [el('div', {}, [icon(label), label === 'Messages' ? badge() : null])])
+    ])])])]);
+  }
+  function buildNav() {
+    return el('div', { 'class': 'nav' }, [el('div', {}, [el('div', { 'class': 'row' }, [
+      navLink('/', 'Home'), navLink('/explore/', 'Search'), navLink('/reels/', 'Reels'), navLink('#', 'New post'),
+      navLink('/direct/inbox/', 'Messages'), navLink('#', 'Professional dashboard'),
+      el('div', {}, [el('a', { href: '/' + ME + '/', role: 'link', tabindex: '0' }, [el('img', { alt: '' + ME + "'s profile picture", width: '24', height: '24' })])])
+    ])])]);
+  }
+  function buildBubble() {
+    return el('div', { 'class': 'bubble' }, [
+      el('div', { 'aria-label': 'Messages - ' + F.unread + ' new notifications', role: 'button', tabindex: '0' }, [icon('Messages'), badge()])
+    ]);
+  }
+  function buildHeader() {
+    return el('header', { 'class': 'top' }, [icon('Instagram'), el('a', { href: '/notifications/', role: 'link' }, [icon('Notifications')])]);
+  }
+  function buildPromo() {
+    return el('div', { 'class': '_a9_9' }, [el('div', { 'class': '_a9_b' }, [
+      el('div', { 'data-bloks-name': 'bk.components.Flexbox' }, [el('span', { text: 'Edit your videos on a bigger screen' }), el('div', { role: 'button', text: 'Learn more' })])
+    ])]);
+  }
+  function buildLogin() {
+    // Login and security screens are drawn with the same component as the promo card.
+    return el('div', { id: 'login', 'data-bloks-name': 'bk.components.Flexbox' }, [
+      el('span', { text: 'Confirm it is you' }), el('input', { type: 'text' }), el('div', { role: 'button', text: 'Continue' })
+    ]);
+  }
+  function buildAppBar() {
+    return el('div', { 'class': 'appbar' }, [el('div', {}, [
+      icon('Close'), el('span', { text: 'Instagram' }), el('div', { role: 'button', tabindex: '0', text: 'Use the app' })
+    ])]);
+  }
+
+  // ---- Router ----------------------------------------------------------------------
+  var root = document.getElementById('mount_0_0_aa');
+  if (opts.oldSafari) {
+    // Older iOS versions don't move the scroll position when something above the screen changes size.
+    document.head.appendChild(el('style', { text: '*{overflow-anchor:none!important}' }));
+  }
+  // ---- Reels ----------------------------------------------------------------
+  // The endless viewer: a snapping list of videos. The address follows the video on screen, except when
+  // the viewer lies over a chat. With opts.pageViewer the page itself scrolls and nothing snaps.
+  function buildClips(first, overChat) {
+    var ids = [first].concat(['R1', 'R2', 'R3', 'R4', 'R5'].filter(function (id) { return id !== first; }));
+    var box = el('div', { 'class': 'clips' + (opts.pageViewer ? ' page' : '') }, ids.map(function (id) {
+      var video = fakeVideo(), speaker = el('button', {}, [icon('Audio is muted')]);
+      video.muted = true;
+      speaker.addEventListener('click', function (e) {
+        e.stopPropagation();
+        video.muted = !video.muted;
+        speaker.replaceChildren(icon(video.muted ? 'Audio is muted' : 'Audio is playing'));
+      });
+      return el('div', { 'class': 'slide', id: id }, [video, speaker,
+        el('div', { 'class': 'remarks' }, [el('div', { style: 'height:400px', text: 'comments' })])]);
+    }));
+    function top(slide) { return Math.abs(slide.getBoundingClientRect().top - (opts.pageViewer ? 60 : box.getBoundingClientRect().top)); }
+    function current() { return Array.from(box.children).reduce(function (a, b) { return top(b) < top(a) ? b : a; }); }
+    function follow() {
+      if (!box.isConnected) { return; }
+      if (!overChat && location.pathname !== '/reels/' + current().id + '/') { history.replaceState({}, '', '/reels/' + current().id + '/'); }
+    }
+    (opts.pageViewer ? window : box).addEventListener('scroll', follow);
+    F.reel = function () { return current().id; };
+    F.nextReel = function () { var next = current().nextElementSibling; if (next) { next.scrollIntoView({ block: 'start' }); } };
+    var from = 0;
+    box.addEventListener('touchstart', function (e) { from = e.changedTouches[0].clientY; });
+    box.addEventListener('touchend', function (e) { if (from - e.changedTouches[0].clientY > 50) { F.nextReel(); } });
+    document.addEventListener('keydown', function (e) { if (box.isConnected && e.key === 'ArrowDown') { F.nextReel(); } });
+    return box;
+  }
+  F.openOverChat = function (id) { var box = buildClips(id, true); root.appendChild(el('div', { id: 'over', style: 'position:fixed;inset:0' }, [box])); };
+
+  function render() {
+    var path = location.pathname;
+    root.textContent = '';
+    feed = null;
+    var main = el('main', { role: 'main' });
+    if (path === '/') {
+      feed = newFeed();
+      var stories = el('div', { 'class': 'stories' });
+      for (var i = 0; i < 12; i++) { stories.appendChild(el('div', { role: 'button', 'aria-label': 'Story by friend' + i, text: 'friend' + i })); }
+      main.appendChild(el('div', { 'class': 'storybox' }, [stories]));
+      main.appendChild(buildPromo());
+      main.appendChild(el('div', {}, [feed.box, feed.spinner]));
+    } else if (path === '/explore/') {
+      main.appendChild(el('div', {}, [el('input', { type: 'text', placeholder: 'Search', id: 'search' })]));
+      var grid = el('div', { id: 'grid' });
+      for (var j = 0; j < 12; j++) { grid.appendChild(el('a', { href: '/p/EXP' + j + '/', text: 'grid' })); }
+      main.appendChild(grid);
+    } else if (path === '/' + ME + '/') {
+      main.appendChild(buildPromo());
+      main.appendChild(el('div', { id: 'profile', text: ME }));
+    } else if (/^\/(accounts|challenge)\//.test(path)) {
+      main.appendChild(buildLogin());
+    } else if (/^\/reels?\/R\d\/$/.test(path)) {
+      main.appendChild(buildClips(path.split('/')[2]));
+    } else if (path === '/direct/t/9/') {
+      ['R2', 'R4'].forEach(function (id) { main.appendChild(el('a', { href: '/reels/' + id + '/', 'class': 'card', text: 'a reel for you' })); });
+    } else if (/^\/stories\//.test(path)) {
+      main.appendChild(el('div', { 'class': 'story' }, [el('div', {}, [fakeVideo()]), el('div', {}, [fakeVideo()])]));
+    } else {
+      main.appendChild(el('div', { id: 'page', text: path }));
+    }
+    root.appendChild(el('div', {}, [buildHeader(), main, buildNav(), buildBubble()]));
+    if (path === '/') { window.scrollTo(0, 0); updateFeed(); }
+  }
+  F.push = function (path) { history.pushState({}, '', path); render(); };
+  F.setUnread = function (n) {
+    F.unread = n;
+    document.querySelectorAll('.badge').forEach(function (old) {
+      var fresh = badge();
+      if (fresh) { old.replaceWith(fresh); } else { old.remove(); }
+    });
+  };
+  // Instagram handles link taps in one listener on the page's root, so preventDefault alone may not stop it.
+  root.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href]');
+    if (!a) { return; }
+    var href = a.getAttribute('href');
+    if (href === '#') {
+      e.preventDefault();
+      return;
+    }
+    if (href.charAt(0) === '/') { e.preventDefault(); F.push(href); }
+  });
+  window.addEventListener('popstate', render);
+
+  // Every frame: note which posts are really on screen, leaving out any part a parent box clips away.
+  (function watch() {
+    if (feed) {
+      var top = 0, bottom = innerHeight;
+      for (var box = feed.box; box && box !== document.body; box = box.parentElement) {
+        if (getComputedStyle(box).overflowY === 'visible') { continue; }
+        var clip = box.getBoundingClientRect();
+        top = Math.max(top, clip.top);
+        bottom = Math.min(bottom, clip.bottom);
+      }
+      for (var id in feed.mounted) {
+        var r = feed.mounted[id].getBoundingClientRect();
+        if (r.height > 1 && Math.min(r.bottom, bottom) - Math.max(r.top, top) > 1) { F.seen[id] = feed.mounted[id].__item.media.test_kind; }
+      }
+    }
+    requestAnimationFrame(watch);
+  })();
+
+  document.addEventListener('DOMContentLoaded', function () {
+    render();
+    if (location.pathname === '/') { readFirstPage(); }
+    // The banner is skipped once Instagram's own "dismissed" flag is set.
+    setTimeout(function () {
+      var dismissed = false;
+      try { dismissed = localStorage.getItem('ig_uta_b') === 'true'; } catch (e) {}
+      if (!dismissed || opts.forceAppBar) { document.body.appendChild(buildAppBar()); }
+      F.appBarDecided = true;
+    }, 500);
+  });
+})();
+</script>
+</body>
+</html>

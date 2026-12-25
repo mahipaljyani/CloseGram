@@ -38,8 +38,7 @@ struct CloseGramApp: App {
             if phase == .active {
                 LockStore.appActive = true
                 LockStore.sync()
-                web.refreshTimeBasedMode()
-                web.reloadIfBlocked()
+                web.appBecameActive()
             }
             if phase == .background {
                 LockStore.appActive = false

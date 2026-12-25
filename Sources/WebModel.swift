@@ -1,66 +1,51 @@
 import SwiftUI
 import WebKit
 
-/// Owns the web view that shows instagram.com and keeps the injected script in sync with settings.
-final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+/// Owns the tabs: one live page each, which one is showing, and the settings they run with.
+/// Publishes nothing itself. The bar and back button watch `shell` instead, so the main screen
+/// never redraws while you scroll.
+final class WebModel: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     static let origin = "https://www.instagram.com"
 
-    /// Hosts that stay inside the app. Anything else opens in Safari.
-    private static let internalHosts = ["instagram.com", "facebook.com", "meta.com", "fbcdn.net", "cdninstagram.com", "fbsbx.com"]
+    let shell = ShellState()
+    /// Holds every tab's web view, one on top of the other.
+    let container = PageContainer()
 
-    /// A normal iPhone Safari user agent, so Instagram serves its full mobile site.
-    private static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
-
-    /// Instagram's own top-level screens, which have their own navigation, so no back button is shown on them.
-    private static let rootPaths: Set<String> = ["/", "/direct/inbox/", "/explore/", "/accounts/login/"]
-
-    let webView: WKWebView
-    /// Not published: it changes on every page, and the screen only needs `showsBackButton`.
-    private(set) var path = "/" { didSet { updateBackButton() } }
-    private var canGoBack = false { didSet { updateBackButton() } }
-    /// True on pages deeper than a top-level screen, where a native back button helps.
-    @Published private(set) var showsBackButton = false
-
-    private func updateBackButton() {
-        let show = canGoBack && !Self.rootPaths.contains(path)
-        if show != showsBackButton { showsBackButton = show }
-    }
-    private var installed: ScriptConfig?
     var onRoute: ((String) -> Void)?
     var onStat: ((String) -> Void)?
-    private var backObservation: NSKeyValueObservation?
 
+    private var pages: [AppTab: TabPage] = [:]
+    private var visible: TabPage?
+    private var installed: ScriptConfig
+    private let defaults = UserDefaults.standard
+
+    /// The page you are looking at, for the stats screen.
+    var path: String { visible?.path ?? "/" }
 
     override init() {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        config.websiteDataStore = .default() // persistent: keeps the Instagram session cookie on the device
-        webView = WKWebView(frame: .zero, configuration: config)
+        installed = ScriptConfig.current()
+        profilePath = defaults.string(forKey: Self.profileKey)
+        signedIn = defaults.bool(forKey: Self.signedInKey)
         super.init()
+        #if DEBUG
+        forceBar = CommandLine.arguments.contains("-showTabs")
+        #endif
 
-        config.userContentController.add(WeakMessageHandler(self), name: "qg")
-        webView.customUserAgent = Self.userAgent
-        webView.allowsBackForwardNavigationGestures = true
-        webView.allowsLinkPreview = false // long-press should not pop up a Safari link preview
-        webView.scrollView.alwaysBounceHorizontal = false
-        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
-        webView.navigationDelegate = self
-        webView.uiDelegate = self
+        shell.setTabs(installed.tabs)
+        shell.setSelected(installed.startTab)
 
-        let refresh = UIRefreshControl()
-        refresh.addTarget(self, action: #selector(pulledToRefresh(_:)), for: .valueChanged)
-        webView.scrollView.refreshControl = refresh
+        cookies.add(self)
+        readSession()
+        NotificationCenter.default.addObserver(self, selector: #selector(memoryIsLow),
+                                               name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
 
-        backObservation = webView.observe(\.canGoBack, options: [.new]) { [weak self] view, _ in
-            DispatchQueue.main.async { self?.canGoBack = view.canGoBack }
-        }
-
-        let current = installScript()
+        let first = makePage(installed.startTab)
+        reveal(first)
         if LockStore.isOn {
             // Give Screen Time a moment to lift the lock, or the first load is blocked.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.navigate(current.startPath) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak first] in first?.loadRoot() }
         } else {
-            navigate(current.startPath)
+            first.loadRoot()
         }
         #if DEBUG
         startDebugEval()
@@ -68,16 +53,16 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDele
     }
 
     #if DEBUG
-    /// Debug builds only: runs JavaScript dropped into Documents/eval.js and writes the result to
-    /// Documents/eval.out, so the page can be inspected from the Mac while testing in the simulator.
+    /// Debug builds only: runs JavaScript dropped into Documents/eval.js in the tab on screen and writes the
+    /// result to Documents/eval.out, so the page can be inspected from the Mac while testing.
     private func startDebugEval() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let input = docs.appendingPathComponent("eval.js")
         let output = docs.appendingPathComponent("eval.out")
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, let js = try? String(contentsOf: input, encoding: .utf8) else { return }
+            guard let self, let page = self.visible, let js = try? String(contentsOf: input, encoding: .utf8) else { return }
             try? FileManager.default.removeItem(at: input)
-            self.webView.evaluateJavaScript(js) { result, error in
+            page.webView.evaluateJavaScript(js) { result, error in
                 let text = result.map { String(describing: $0) } ?? "error: \(String(describing: error))"
                 try? text.write(to: output, atomically: true, encoding: .utf8)
             }
@@ -85,169 +70,360 @@ final class WebModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDele
     }
     #endif
 
-    /// Rebuilds the injected script from the current settings. Reloads the page,
-    /// or goes to the new start page when the settings change where the app opens.
-    func applySettings() {
-        let previous = installed
-        let current = installScript()
-        if previous?.startPath != current.startPath || previous?.messagesOnly != current.messagesOnly {
-            navigate(current.startPath)
-        } else {
-            webView.reload()
+    /// Debug builds only, launch argument -showTabs: keeps the bar up while signed out, for the UI tests.
+    private var forceBar = false
+
+    // MARK: Tabs
+
+    /// Where a tab starts. Nil for Profile until Instagram's page has told us which one is yours.
+    func rootPath(for tab: AppTab) -> String? {
+        switch tab {
+        case .home: return installed.followingOnly ? "/?variant=following" : "/"
+        case .search: return "/explore/"
+        case .reels: return "/reels/"
+        case .messages: return "/direct/inbox/"
+        case .profile: return profilePath
         }
     }
 
-    /// Called every few seconds: quiet hours start and end with the clock, not with a settings change.
-    func refreshTimeBasedMode() {
-        if ScriptConfig.current() != installed { applySettings() }
+    var searchShowsRecents: Bool { installed.blockExplore }
+
+    /// True on a tab's first page. Search has two: with the Explore grid hidden, it rests on Instagram's
+    /// own search screen, which lists recent searches.
+    func isRoot(_ path: String, of tab: AppTab) -> Bool {
+        if tab == .search && searchShowsRecents && path == "/explore/search/" { return true }
+        return path == rootPath(for: tab).map(TabPage.pathOnly)
     }
+
+    /// A tap on the bar.
+    func select(_ tab: AppTab) {
+        guard tab != shell.selected else {
+            if visible?.tab == tab { visible?.tappedAgain() }
+            return
+        }
+        shell.setSelected(tab)
+        if pages[tab] != nil {
+            show(tab)
+        } else {
+            // Making a web view takes a moment. Let the bar light up first, so the tap feels instant.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+                guard let self, self.shell.selected == tab else { return }
+                self.show(tab)
+            }
+        }
+    }
+
+    private func show(_ tab: AppTab) {
+        shell.setSelected(tab)
+        guard let page = pages[tab] else {
+            let page = makePage(tab)
+            reveal(page)
+            page.loadRoot()
+            return
+        }
+        guard page !== visible else { return }
+        reveal(page)
+        onRoute?(page.path)
+        // The page counted this visit itself if it loaded on screen, but not if it loaded early.
+        if tab == .search && isRoot(page.path, of: .search) && installed.blockExplore { onStat?("explore") }
+    }
+
+    private func reveal(_ page: TabPage) {
+        if visible !== page { visible?.setShown(false) }
+        visible = page
+        page.setShown(true)
+        if covered { page.setMediaPaused(true) }
+        refreshShell()
+    }
+
+    private func makePage(_ tab: AppTab) -> TabPage {
+        let page = TabPage(tab: tab, model: self, script: InjectedScript.source(installed.running(in: tab)))
+        page.setShown(false)
+        container.addSubview(page.webView)
+        pages[tab] = page
+        return page
+    }
+
+    /// Throws away every page except the one on screen. They load again when you open them.
+    private func dropHiddenPages() {
+        for (tab, page) in pages where page !== visible {
+            page.tearDown()
+            pages[tab] = nil
+        }
+    }
+
+    // MARK: Moving around
 
     func goHome() {
-        navigate((installed ?? ScriptConfig.current()).startPath)
+        open(rootPath(for: installed.startTab) ?? "/", in: installed.startTab)
     }
 
+    /// Opens a path in the tab it belongs to.
     func navigate(_ path: String) {
-        guard let url = URL(string: Self.origin + path) else { return }
-        webView.load(URLRequest(url: url))
+        open(path, in: tab(for: TabPage.pathOnly(path)))
     }
 
-    /// A load that Screen Time blocked, retried once the lock is lifted.
-    private var blockedLoads = 0
-
-    func reloadIfBlocked() {
-        guard blockedLoads > 0 else { return }
-        blockedLoads = 0
-        if webView.url == nil { goHome() } else { webView.reload() }
+    private func tab(for path: String) -> AppTab {
+        let tab: AppTab
+        if path.hasPrefix("/direct/") { tab = .messages }
+        else if path.hasPrefix("/explore/") { tab = .search }
+        else if path.hasPrefix("/reels/") { tab = .reels }
+        else if path == profilePath { tab = .profile }
+        else { tab = .home }
+        return shell.tabs.contains(tab) ? tab : installed.startTab
     }
 
-    func goBack() {
-        if webView.canGoBack { webView.goBack() }
+    private func open(_ path: String, in tab: AppTab) {
+        let isRoot = rootPath(for: tab).map(TabPage.pathOnly) == TabPage.pathOnly(path)
+        if isRoot {
+            show(tab)
+            pages[tab]?.goToRoot()
+        } else {
+            let page = pages[tab] ?? makePage(tab)
+            shell.setSelected(tab)
+            reveal(page)
+            page.load(path)
+        }
+    }
+
+    func goBack() { visible?.goBack() }
+
+    /// Stops videos while the pause or daily limit screen covers the page.
+    func setCovered(_ covered: Bool) {
+        self.covered = covered
+        visible?.setMediaPaused(covered)
+    }
+
+    private var covered = false
+
+    // MARK: Reports from the pages
+
+    /// The page moved, or can now go back.
+    func pageChanged(_ page: TabPage) {
+        if page === visible { refreshShell() }
+    }
+
+    // Only the page on screen counts for the stats. The others load quietly in the background.
+    func pageRouted(_ page: TabPage) {
+        if page === visible { onRoute?(page.path) }
+    }
+
+    func pageStat(_ kind: String, from page: TabPage) {
+        if page === visible { onStat?(kind) }
+    }
+
+    /// A link inside one tab that leads to another tab's first page.
+    func pageWants(_ tab: AppTab, from page: TabPage) {
+        guard page === visible, page.tab != tab, shell.tabs.contains(tab) else { return }
+        show(tab)
+        if page.tab != .messages { page.leaveFullScreen() }
+    }
+
+    func pageLoaded(_ page: TabPage) {
+        if page === visible { schedulePreload() }
+    }
+
+    private func refreshShell() {
+        guard let page = visible else { return }
+        // A chat needs the room for its text field, and stories are full screen. Both have their own back button.
+        let fullScreen = page.path.hasPrefix("/direct/t/") || page.path.hasPrefix("/stories/")
+        let locked = !forceBar && (!signedIn || Self.isSignInPath(page.path))
+        let isRoot = page.path == "/" || page.path == "/accounts/login/" || isRoot(page.path, of: page.tab)
+        shell.setBarHidden(locked || fullScreen)
+        shell.setShowsSettings(!fullScreen)
+        shell.setShowsBack(page.canGoBack && !isRoot && !fullScreen)
+    }
+
+    private static func isSignInPath(_ path: String) -> Bool {
+        ["/accounts/login/", "/accounts/onetap/", "/accounts/signup/", "/accounts/emailsignup/", "/accounts/password/",
+         "/accounts/two_factor/", "/accounts/suspended/", "/challenge/", "/two_factor/", "/auth_platform/"]
+            .contains { path.hasPrefix($0) }
+    }
+
+    // MARK: Loading tabs early
+
+    private static let roomyMemory: UInt64 = 5 * 1024 * 1024 * 1024
+    private var preloadScheduled = false
+    private var memoryWasLow = false
+
+    /// Once the first page is up, loads Messages and then Search, so the first switch is instant too.
+    private func schedulePreload() {
+        guard !preloadScheduled, !memoryWasLow, signedIn, visible?.hasLoaded == true else { return }
+        preloadScheduled = true
+        preload(.messages, after: 2)
+        if ProcessInfo.processInfo.physicalMemory > Self.roomyMemory { preload(.search, after: 5) }
+    }
+
+    private func preload(_ tab: AppTab, after delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.preloadScheduled, !self.memoryWasLow, self.signedIn, self.pages[tab] == nil,
+                  self.shell.tabs.contains(tab), UIApplication.shared.applicationState == .active else { return }
+            // Making a web view would drop frames mid-scroll. Wait for the finger and the page to rest.
+            if let scroll = self.visible?.webView.scrollView, scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
+                self.preload(tab, after: 1)
+                return
+            }
+            self.makePage(tab).loadRoot()
+        }
+    }
+
+    @objc private func memoryIsLow() {
+        memoryWasLow = true
+        dropHiddenPages()
+    }
+
+    // MARK: Signing in and out
+
+    private static let profileKey = "profilePath"
+    private static let signedInKey = "signedIn"
+
+    private var cookies: WKHTTPCookieStore { WKWebsiteDataStore.default().httpCookieStore }
+    private var signedIn: Bool
+    private var account: String?          // Instagram's numeric user ID. Kept in memory only, to notice a switch.
+    private var profilePath: String?
+    private var readingSession = false
+
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+        // Instagram touches its cookies on nearly every request, so look at most once a second.
+        guard !readingSession else { return }
+        readingSession = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.readingSession = false
+            self?.readSession()
+        }
+    }
+
+    /// Checks whether you are signed in, by whether Instagram's session cookie exists. Its value is not used.
+    private func readSession() {
+        cookies.getAllCookies { [weak self] all in
+            let mine = all.filter { $0.domain.hasSuffix("instagram.com") && !$0.value.isEmpty }
+            let signedIn = mine.contains { $0.name == "sessionid" }
+            let account = mine.first { $0.name == "ds_user_id" }?.value
+            self?.sessionRead(signedIn: signedIn, account: signedIn ? account : nil)
+        }
+    }
+
+    private var hasReadSession = false
+    private var confirmingSignOut = false
+
+    private func sessionRead(signedIn now: Bool, account newAccount: String?) {
+        // Look twice before believing you signed out: starting over loses your place in the feed.
+        if hasReadSession && signedIn && !now && !confirmingSignOut {
+            confirmingSignOut = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.readSession() }
+            return
+        }
+        confirmingSignOut = false
+        let changed = hasReadSession && (now != signedIn || newAccount != account)
+        hasReadSession = true
+        signedIn = now
+        account = newAccount
+        defaults.set(now, forKey: Self.signedInKey)
+        if changed || !now {
+            // The other tabs still show the old account, so they start over.
+            dropHiddenPages()
+            preloadScheduled = false
+        }
+        if !now {
+            setProfile(nil)
+            shell.setUnread(0)
+            if changed { startOver() } // sign in from a fresh page, not one that remembers the old account
+        }
+        refreshShell()
+        schedulePreload()
+    }
+
+    /// Instagram's page told us which profile is yours.
+    func learnedProfile(_ path: String) {
+        let path = TabPage.pathOnly(path)
+        guard path != "/", path != profilePath else { return }
+        let switched = profilePath != nil
+        setProfile(path)
+        pages[.profile]?.profileKnown(switched: switched)
+        refreshShell()
+    }
+
+    private func setProfile(_ path: String?) {
+        guard path != profilePath else { return }
+        profilePath = path
+        defaults.set(path, forKey: Self.profileKey)
     }
 
     /// Signs out of everything by deleting all cookies and site data.
     func clearAllData() {
-        let store = webView.configuration.websiteDataStore
-        store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
-            self?.goHome()
+        WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in
+            guard let self else { return }
+            self.hasReadSession = false // this is no surprise, so there is nothing to double-check
+            self.sessionRead(signedIn: false, account: nil)
+            self.startOver()
         }
     }
 
-    @discardableResult
-    private func installScript() -> ScriptConfig {
-        let config = ScriptConfig.current()
-        let controller = webView.configuration.userContentController
-        controller.removeAllUserScripts()
-        controller.addUserScript(WKUserScript(source: InjectedScript.source(config), injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        installed = config
-        return config
+    // MARK: Settings
+
+    /// True while the settings screen is open. Changes wait until it closes, so flipping three
+    /// switches reloads the page once, not three times.
+    var holdSettings = false
+
+    func settingsClosed() {
+        holdSettings = false
+        applySettings()
     }
 
-    @objc private func pulledToRefresh(_ sender: UIRefreshControl) {
-        webView.reload()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { sender.endRefreshing() }
+    /// Called every few seconds: quiet hours start and end with the clock, not with a settings change.
+    /// Waits while you are scrolling, because switching modes replaces the page under your finger.
+    func refreshTimeBasedMode() {
+        if let scroll = visible?.webView.scrollView, scroll.isTracking || scroll.isDragging || scroll.isDecelerating { return }
+        applySettings()
     }
 
-    private static func isInternal(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased() else { return true } // about:blank, blob:, data:
-        return internalHosts.contains { host == $0 || host.hasSuffix("." + $0) }
-    }
+    private func applySettings() {
+        let current = ScriptConfig.current()
+        guard !holdSettings, current != installed else { return }
+        let previous = installed
+        installed = current
+        shell.setTabs(current.tabs)
 
-    // MARK: WKScriptMessageHandler
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
-        switch type {
-        case "route":
-            if let path = body["path"] as? String {
-                self.path = path
-                onRoute?(path)
-            }
-        case "stat":
-            if let kind = body["kind"] as? String { onStat?(kind) }
-        case "log":
-            NSLog("[QG] %@", (body["text"] as? String) ?? "")
-        default:
-            break
-        }
-    }
-
-    // MARK: WKNavigationDelegate
-
-    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let url = navigationAction.request.url, navigationAction.targetFrame?.isMainFrame ?? true else {
-            decisionHandler(.allow)
+        guard let page = visible, previous.messagesOnly == current.messagesOnly, current.tabs.contains(page.tab) else {
+            startOver()
             return
         }
-        if let scheme = url.scheme?.lowercased(), scheme != "http", scheme != "https" {
-            // Blocks instagram:// and other app links, so nothing bounces you into the native app.
-            decisionHandler(["about", "blob", "data"].contains(scheme) ? .allow : .cancel)
-            return
-        }
-        if !Self.isInternal(url) {
-            UIApplication.shared.open(url)
-            decisionHandler(.cancel)
-            return
-        }
-        decisionHandler(.allow)
+        dropHiddenPages()
+        preloadScheduled = false
+        page.install(InjectedScript.source(current.running(in: page.tab)))
+        // The feed's address changes with "Following only". Everything else needs just a reload.
+        if page.tab == .home && previous.followingOnly != current.followingOnly { page.loadRoot() } else { page.reload() }
     }
 
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        handleFailure(error)
+    /// Drops every page and opens the first tab fresh.
+    private func startOver() {
+        visible?.tearDown()
+        if let tab = visible?.tab { pages[tab] = nil }
+        visible = nil
+        dropHiddenPages()
+        preloadScheduled = false
+        show(installed.startTab)
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handleFailure(error)
-    }
+    // MARK: Coming back to the app
 
-    /// WebKit reports Screen Time and content-filter blocks as codes 104 and 105.
-    private func handleFailure(_ error: Error) {
-        let nsError = error as NSError
-        guard nsError.domain == "WebKitErrorDomain", [104, 105].contains(nsError.code) else { return }
-        blockedLoads += 1
-        if blockedLoads <= 2 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self else { return }
-                if self.webView.url == nil { self.goHome() } else { self.webView.reload() }
-            }
-        }
-    }
-
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        blockedLoads = 0
-        if let path = webView.url?.path { self.path = path.hasSuffix("/") ? path : path + "/" }
-    }
-
-    // MARK: WKUIDelegate
-
-    /// Links that ask for a new window load in the same view.
-    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            if Self.isInternal(url) {
-                webView.load(navigationAction.request)
-            } else {
-                UIApplication.shared.open(url)
-            }
-        }
-        return nil
-    }
-
-    /// The system still shows its own camera and microphone prompt the first time.
-    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(origin.host.hasSuffix("instagram.com") ? .grant : .deny)
+    func appBecameActive() {
+        refreshTimeBasedMode()
+        pages.values.forEach { $0.reloadIfBlocked() }
+        visible?.recover()
     }
 }
 
-/// Breaks the retain cycle between the web view's content controller and WebModel.
-private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
-    weak var target: WKScriptMessageHandler?
-    init(_ target: WKScriptMessageHandler) { self.target = target }
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        target?.userContentController(controller, didReceive: message)
+/// Stacks the tabs' web views and keeps each one the size of the screen area above the bar.
+final class PageContainer: UIView {
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        for view in subviews where view.frame != bounds { view.frame = bounds }
     }
 }
 
-struct WebView: UIViewRepresentable {
-    let model: WebModel
-    func makeUIView(context: Context) -> WKWebView { model.webView }
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+struct WebTabs: UIViewRepresentable {
+    let container: PageContainer
+    func makeUIView(context: Context) -> PageContainer { container }
+    func updateUIView(_ uiView: PageContainer, context: Context) {}
 }

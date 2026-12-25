@@ -63,6 +63,10 @@ struct ScriptConfig: Codable, Equatable {
     var hideStories: Bool
     var messagesOnly: Bool
     var grayscale: Bool
+    /// The tab this copy of the script runs in. Links to another tab's first page switch tabs instead.
+    var tab = AppTab.home.rawValue
+    /// The app draws its own bar, so the script hides Instagram's.
+    var nativeNav = true
 
     static func current() -> ScriptConfig {
         ScriptConfig(
@@ -80,10 +84,19 @@ struct ScriptConfig: Codable, Equatable {
         )
     }
 
-    /// Where the app opens for these settings.
-    var startPath: String {
-        if messagesOnly { return "/direct/inbox/" }
-        if followingOnly { return "/?variant=following" }
-        return "/"
+    /// The same settings for the script in one tab.
+    func running(in tab: AppTab) -> ScriptConfig {
+        var copy = self
+        copy.tab = tab.rawValue
+        return copy
     }
+
+    /// The tabs in the bar for these settings, in order.
+    var tabs: [AppTab] {
+        if messagesOnly { return [.messages] }
+        return blockReels ? [.home, .search, .messages, .profile] : [.home, .search, .reels, .messages, .profile]
+    }
+
+    /// Where the app opens for these settings.
+    var startTab: AppTab { messagesOnly ? .messages : .home }
 }

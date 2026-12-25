@@ -40,9 +40,33 @@ final class LockModel: ObservableObject {
         }
     }
 
-    func unlock() {
+    /// The first unlock of the day goes straight through. After that it asks first.
+    /// This is a UIKit alert because it belongs to no row, so the list redrawing can't dismiss it.
+    func askToUnlock(_ stats: StatsStore) {
+        let count = stats.day(Date()).unlocks
+        guard count > 0 else {
+            unlock(stats)
+            return
+        }
+        let question = UnlockWords.question(after: count)
+        let alert = UIAlertController(title: question.title, message: question.message, preferredStyle: .alert)
+        let keep = UIAlertAction(title: "Keep it locked", style: .cancel)
+        alert.addAction(keep)
+        alert.addAction(UIAlertAction(title: "Unlock anyway", style: .default) { _ in self.unlock(stats) })
+        alert.preferredAction = keep
+        Self.topController?.present(alert, animated: true)
+    }
+
+    private static var topController: UIViewController? {
+        var top = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.rootViewController
+        while let next = top?.presentedViewController { top = next }
+        return top
+    }
+
+    private func unlock(_ stats: StatsStore) {
         do {
             try LockStore.unlockForAWhile()
+            stats.recordUnlock() // before the line below, which redraws the count
             unlockedUntil = LockStore.unlockedUntil
         } catch {
             message = "Couldn't unlock: \(error.localizedDescription)"
@@ -55,9 +79,36 @@ final class LockModel: ObservableObject {
     }
 }
 
+/// What the app says about how often you unlocked Instagram. It gets firmer as the count climbs,
+/// but only states facts and asks.
+enum UnlockWords {
+    static func times(_ count: Int) -> String {
+        switch count {
+        case 1: return "once"
+        case 2: return "twice"
+        default: return "\(count) times"
+        }
+    }
+
+    static func question(after count: Int) -> (title: String, message: String) {
+        let message: String
+        switch count {
+        case 1: message = "Do you need it again?"
+        case 2: message = "What do you need it for this time?"
+        case 3, 4: message = "Do you really want to do that again?"
+        default:
+            let minutes = count * LockStore.unlockMinutes
+            let total = minutes % 60 == 0 ? "\(minutes / 60) h" : "\(minutes / 60) h \(minutes % 60) min"
+            message = "That's up to \(total) of unlocked time. Can this one wait until tomorrow?"
+        }
+        return ("You've already unlocked Instagram \(times(count)) today", message)
+    }
+}
+
 /// Settings for locking the real Instagram app with Screen Time.
 struct InstaLockSection: View {
     @ObservedObject var lock: LockModel
+    @EnvironmentObject private var stats: StatsStore
 
     var body: some View {
         Section {
@@ -70,7 +121,13 @@ struct InstaLockSection: View {
                     LabeledContent("Unlocked until", value: until.formatted(date: .omitted, time: .shortened))
                     Button("Lock again now") { lock.lockAgain() }
                 } else if lock.hasApps {
-                    Button("Unlock for \(LockStore.unlockMinutes) minutes") { lock.unlock() }
+                    Button("Unlock for \(LockStore.unlockMinutes) minutes") { lock.askToUnlock(stats) }
+                }
+                let count = stats.day(Date()).unlocks
+                if count > 0 {
+                    Text("Unlocked \(UnlockWords.times(count)) today")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             if let message = lock.message {

@@ -36,6 +36,8 @@ struct InsightsView: View {
                     hourChart
                     firstStopCard
                     keptOutCard
+                    // Only for people who use the lock.
+                    if LockStore.isOn || stats.unlocks(days: 7) > 0 { unlocksCard }
                     Label("All of this stays on your iPhone.", systemImage: "lock.shield")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.5))
@@ -337,6 +339,37 @@ struct InsightsView: View {
                 }
             }
         }
+        .padding(16)
+        .card()
+    }
+
+    private var unlocksCard: some View {
+        let total = stats.unlocks(days: 7)
+        return VStack(alignment: .leading, spacing: 12) {
+            cardTitle("Instagram app unlocks", subtitle: total > 0 ? "Unlocked \(UnlockWords.times(total)) in the last 7 days" : "None in the last 7 days")
+            if total > 0 {
+                Chart(week, id: \.self) { date in
+                    let count = stats.day(date).unlocks
+                    BarMark(
+                        x: .value("Day", date, unit: .day),
+                        y: .value("Unlocks", appeared ? count : 0)
+                    )
+                    .foregroundStyle(Calendar.current.isDateInToday(date) ? Color.cgGold : .white.opacity(0.3))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .annotation(position: .top) {
+                        if count > 0 { Text("\(count)").font(.caption2).foregroundStyle(.white.opacity(0.6)) }
+                    }
+                }
+                .chartXAxis {
+                    AxisMarks(values: .stride(by: .day)) { _ in
+                        AxisValueLabel(format: .dateTime.weekday(.narrow)).foregroundStyle(.white.opacity(0.6))
+                    }
+                }
+                .chartYAxis(.hidden)
+                .frame(height: 110)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
         .card()
     }

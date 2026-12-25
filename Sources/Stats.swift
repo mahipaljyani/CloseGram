@@ -14,6 +14,21 @@ struct DayStats: Codable {
     var hours = [Int](repeating: 0, count: 24)  // opens per hour of the day
     var first: [String: Int] = [:]             // where each visit went first
     var blocked: [String: Int] = [:]           // things CloseGram kept out of the way
+    var unlocks = 0                            // timed unlocks of the real Instagram app
+}
+
+extension DayStats {
+    /// Fields added later are missing from days saved by an older version. Each missing one falls back
+    /// to its default, because one failed day would throw away all the saved stats.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        opens = try values.decodeIfPresent(Int.self, forKey: .opens) ?? opens
+        firstOpen = try values.decodeIfPresent(Date.self, forKey: .firstOpen)
+        hours = try values.decodeIfPresent([Int].self, forKey: .hours) ?? hours
+        first = try values.decodeIfPresent([String: Int].self, forKey: .first) ?? first
+        blocked = try values.decodeIfPresent([String: Int].self, forKey: .blocked) ?? blocked
+        unlocks = try values.decodeIfPresent(Int.self, forKey: .unlocks) ?? unlocks
+    }
 }
 
 /// Counts opens, where each visit goes first, and what got hidden. Stored only on this iPhone.
@@ -53,6 +68,7 @@ final class StatsStore: ObservableObject {
             for hour in [8, 9, 13, 21, 22, 22, 23] { day.hours[hour] += 1 + offset % 3 }
             day.first = ["Messages": 3 + offset, "Feed": 2, "Profiles": 1 + offset % 2, "Search": offset % 3]
             day.blocked = ["suggested": 9 + offset * 3, "feedReel": 5 + offset, "reelsTab": offset % 4, "explore": 2, "feedStop": 1]
+            day.unlocks = [1, 0, 3, 2, 0, 1, 2][offset]
             days[UsageTracker.dayKey(date)] = day
             UserDefaults.standard.set(Double([42, 55, 31, 48, 26, 37, 0][offset] * 60), forKey: "usage-" + UsageTracker.dayKey(date))
         }
@@ -95,6 +111,12 @@ final class StatsStore: ObservableObject {
         update(Date()) { $0.blocked[kind, default: 0] += 1 }
     }
 
+    /// The real Instagram app was unlocked for a while. Saved at once, because you leave for that app next.
+    func recordUnlock() {
+        update(Date()) { $0.unlocks += 1 }
+        save()
+    }
+
     private func recordFirstStop(_ path: String) {
         awaitingFirstStop = false
         let place = Self.place(for: path)
@@ -111,15 +133,17 @@ final class StatsStore: ObservableObject {
 
     private func scheduleSave() {
         pendingSave?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            // Keep about two months.
-            let cutoff = UsageTracker.dayKey(Date().addingTimeInterval(-60 * 86_400))
-            self.days = self.days.filter { $0.key >= cutoff }
-            if let data = try? JSONEncoder().encode(self.days) { self.defaults.set(data, forKey: Self.key) }
-        }
+        let work = DispatchWorkItem { [weak self] in self?.save() }
         pendingSave = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    private func save() {
+        pendingSave?.cancel()
+        // Keep about two months.
+        let cutoff = UsageTracker.dayKey(Date().addingTimeInterval(-60 * 86_400))
+        days = days.filter { $0.key >= cutoff }
+        if let data = try? JSONEncoder().encode(days) { defaults.set(data, forKey: Self.key) }
     }
 
     // MARK: Reading
@@ -146,6 +170,8 @@ final class StatsStore: ObservableObject {
     func blockedTotal(_ kind: String, days count: Int) -> Int {
         lastDays(count).reduce(0) { $0 + day($1).blocked[kind, default: 0] }
     }
+
+    func unlocks(days count: Int) -> Int { lastDays(count).reduce(0) { $0 + day($1).unlocks } }
 
     func firstStops(days count: Int) -> [(place: String, count: Int)] {
         var totals: [String: Int] = [:]

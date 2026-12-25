@@ -10,22 +10,32 @@ struct ContentView: View {
     @AppStorage(Pref.dailyLimit) private var dailyLimit = 0
     @AppStorage(Pref.faceID) private var faceID = false
     @State private var showSettings = false
+    @State private var limitReached = false
 
     private let tick = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
-    private var limitReached: Bool {
-        dailyLimit > 0 && usage.secondsToday >= usage.allowanceToday(limitMinutes: dailyLimit)
-    }
+    /// The gate or limit screen is up, so nothing should play behind it.
+    private var covered: Bool { gate.needsPause || limitReached }
 
     var body: some View {
         ZStack {
-            WebView(model: web)
-                .ignoresSafeArea(.keyboard)
-                .overlay(alignment: .trailing) { sideTabs }
+            Color.cgPage.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                WebTabs(container: web.container)
+                    .overlay(alignment: .bottomLeading) { BackButton(shell: web.shell, action: web.goBack) }
+                    .overlay(alignment: .trailing) { SettingsTab(shell: web.shell, action: openSettings) }
+                TabBar(shell: web.shell, select: web.select)
+            }
+            .ignoresSafeArea(.keyboard) // the page moves itself; the bar stays behind the keyboard
 
             if gate.needsPause {
-                PauseView(messagesOnly: Pref.messagesOnlyNow) { path in
-                    if let path { web.navigate(path) } else { web.goHome() }
+                PauseView(messagesOnly: Pref.messagesOnlyNow) { choice in
+                    switch choice {
+                    case .messages: web.select(.messages)
+                    case .search: web.select(.search)
+                    case .feed: web.goHome()
+                    }
                     withAnimation { gate.needsPause = false }
                 }
                 .transition(.opacity)
@@ -37,14 +47,23 @@ struct ContentView: View {
                 LockView()
             }
         }
-        .sheet(isPresented: $showSettings) {
+        .sheet(isPresented: $showSettings, onDismiss: web.settingsClosed) {
             SettingsView()
                 .presentationDetents([.large])
         }
+        .onAppear {
+            checkLimit()
+            web.setCovered(covered)
+        }
         .onReceive(tick) { _ in
-            if dailyLimit > 0 { usage.objectWillChange.send() } // re-checks the daily limit
+            checkLimit()
             web.refreshTimeBasedMode()   // quiet hours start and end with the clock
         }
+        .onReceive(usage.objectWillChange) { _ in
+            DispatchQueue.main.async { checkLimit() } // the message comes just before the change
+        }
+        .onChange(of: dailyLimit) { _, _ in checkLimit() }
+        .onChange(of: covered) { _, covered in web.setCovered(covered) }
         .onOpenURL { url in
             // closegram://go?path=/direct/inbox/ opens a page. Handy for testing.
             let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value
@@ -54,26 +73,15 @@ struct ContentView: View {
         }
     }
 
-    /// The tabs on the right edge: a back button on deeper pages, and settings.
-    private var sideTabs: some View {
-        VStack(spacing: 8) {
-            if web.showsBackButton {
-                sideTab("chevron.left", label: "Back") { web.goBack() }
-            }
-            sideTab("slider.horizontal.3", label: "Settings") { showSettings = true }
-        }
-        .animation(.easeInOut(duration: 0.2), value: web.showsBackButton)
+    private func openSettings() {
+        web.holdSettings = true
+        showSettings = true
     }
 
-    private func sideTab(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 30, height: 44)
-                .background(.ultraThinMaterial, in: UnevenRoundedRectangle(topLeadingRadius: 10, bottomLeadingRadius: 10))
-        }
-        .opacity(0.7)
-        .accessibilityLabel(label)
+    /// Changes state only when the limit is crossed, so the screen isn't redrawn while you scroll.
+    private func checkLimit() {
+        let reached = dailyLimit > 0 && usage.secondsToday >= usage.allowanceToday(limitMinutes: dailyLimit)
+        if reached != limitReached { limitReached = reached }
     }
 }
 
@@ -108,12 +116,6 @@ struct SettingsView: View {
     @State private var showInsights = false
     @EnvironmentObject private var stats: StatsStore
     @StateObject private var lock = LockModel()
-
-    /// Settings that change the injected script. Changing any of them reloads the page.
-    private var scriptSettings: [Int] {
-        [blockReels, blockExplore, hideSuggested, hideFeedReels, followingOnly, stopAtSeen, hideLikes, hideStories,
-         messagesOnly, quietHours, grayscale].map { $0 ? 1 : 0 } + [feedCap, quietStart, quietEnd]
-    }
 
     var body: some View {
         NavigationStack {
@@ -215,9 +217,6 @@ struct SettingsView: View {
                     .environmentObject(usage)
             }
             .familyActivityPicker(isPresented: $lock.showPicker, selection: $lock.selection)
-            .onChange(of: scriptSettings) { _, _ in
-                web.applySettings()
-            }
             .confirmationDialog("Sign out of Instagram and delete all saved site data?", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("Sign out and clear", role: .destructive) {
                     web.clearAllData()
