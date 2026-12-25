@@ -135,6 +135,12 @@ final class TabPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessa
     private var hasStarted = false
 
     func loadRoot() {
+        // Signed out, Instagram's front page is mostly a big "Open Instagram" button for the other app.
+        // Go straight to the login form. If you are signed in after all, Instagram sends you on to the feed.
+        if model?.signedIn == false {
+            load("/accounts/login/")
+            return
+        }
         guard let root = model?.rootPath(for: tab) else {
             waitForProfile()
             return

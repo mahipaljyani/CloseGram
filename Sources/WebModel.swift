@@ -278,7 +278,7 @@ final class WebModel: NSObject, ObservableObject, WKHTTPCookieStoreObserver {
     private static let signedInKey = "signedIn"
 
     private var cookies: WKHTTPCookieStore { WKWebsiteDataStore.default().httpCookieStore }
-    private var signedIn: Bool
+    private(set) var signedIn: Bool
     private var account: String?          // Instagram's numeric user ID. Kept in memory only, to notice a switch.
     private var profilePath: String?
     private var readingSession = false

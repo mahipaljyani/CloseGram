@@ -150,6 +150,7 @@ struct SettingsTab: View {
             }
             .buttonStyle(TabButtonStyle())
             .opacity(0.7)
+            .offset(y: shell.barHidden ? -240 : 0) // on the login screen, clear of the password box
             .accessibilityLabel("CloseGram settings")
             .accessibilityIdentifier("settings")
         }
